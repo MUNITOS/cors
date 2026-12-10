@@ -1,4 +1,4 @@
-const VERSION = "1.0.0";
+const VERSION = "1.2.0";
 const INTERNAL = "https://state.internal";
 const HOP_BY_HOP = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -84,7 +84,6 @@ function getConfig(env) {
     return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
   };
   const cors = parsed.cors || {};
-  const rates = parsed.rate_limit || {};
   const list = (value, fallback) => Array.isArray(value) ? value.map(String) : fallback;
   const corsOrigins = list(cors.origins, ["*"]);
   const credentials = cors.credentials === true;
@@ -93,16 +92,7 @@ function getConfig(env) {
     : "");
   return {
     configError,
-    timeoutMs: number("timeout_ms", 15000, 100, 120000),
-    maxRequestBytes: number("max_request_bytes", 10 * 1024 * 1024, 1024, 100 * 1024 * 1024),
-    maxResponseBytes: number("max_response_bytes", 25 * 1024 * 1024, 1024, 100 * 1024 * 1024),
-    maxRedirects: number("max_redirects", 5, 0, 10),
     sessionTtlSeconds: number("session_ttl_seconds", 604800, 60, 2592000),
-    rate: {
-      session: numberFrom(rates.session_per_minute, 60, 1, 100000),
-      origin: numberFrom(rates.origin_per_minute, 300, 1, 1000000),
-      global: numberFrom(rates.global_per_minute, 1000, 1, 10000000)
-    },
     cors: {
       origins: corsOrigins,
       methods: list(cors.allow_methods, ["GET", "POST", "OPTIONS", "HEAD"]),
@@ -111,8 +101,6 @@ function getConfig(env) {
       maxAge: numberFrom(cors.max_age, 86400, 0, 86400),
       credentials
     },
-    allowlist: list(parsed.target_allowlist, ["jsonplaceholder.typicode.com"]),
-    blocklist: list(parsed.target_blocklist, []),
     forwardHeaders: list(parsed.forward_headers, DEFAULT_FORWARD_HEADERS).map((x) => x.toLowerCase()),
     logging: !parseError && parsed.log !== false
   };
@@ -173,32 +161,6 @@ function withCors(response, request, config) {
 }
 
 /* ----------------------------- Input parsing ----------------------------- */
-async function readLimited(request, limit) {
-  const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > limit) throw new ProxyError("REQUEST_TOO_LARGE", "Request body exceeds configured limit", 413);
-  if (!request.body) return new Uint8Array();
-  const reader = request.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > limit) {
-        await reader.cancel("request body limit exceeded");
-        throw new ProxyError("REQUEST_TOO_LARGE", "Request body exceeds configured limit", 413);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    try { reader.releaseLock(); } catch { /* already released */ }
-  }
-  const joined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
-  return joined;
-}
 function bytesToBase64(bytes) {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -212,8 +174,8 @@ function base64ToBytes(value) {
     return bytes;
   } catch { throw new ProxyError("INVALID_BASE64", "bodyBase64 is not valid base64", 400); }
 }
-async function parseEnvelope(request, config) {
-  const bytes = await readLimited(request, config.maxRequestBytes);
+async function parseEnvelope(request) {
+  const bytes = await request.arrayBuffer();
   let payload;
   try { payload = JSON.parse(new TextDecoder().decode(bytes)); }
   catch { throw new ProxyError("INVALID_JSON", "Expected a valid JSON envelope", 400); }
@@ -228,57 +190,12 @@ function payloadBody(payload) {
   return new TextEncoder().encode(String(payload.body));
 }
 
-/* ----------------------------- SSRF and target policy ----------------------------- */
-function ipv4IsPublic(host) {
-  const parts = host.split(".");
-  if (parts.length !== 4 || parts.some((p) => !/^\d+$/.test(p) || Number(p) > 255)) return false;
-  const [a, b, c] = parts.map(Number);
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && (b === 0 || b === 168)) return false;
-  if (a === 192 && b === 0 && c === 2) return false;
-  if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return false;
-  if (a === 203 && b === 0 && c === 113) return false;
-  return true;
-}
-function ipv6IsPublic(rawHost) {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host.includes(":")) return true;
-  // Permit only global-unicast 2000::/3 literals. This also blocks IPv4-mapped,
-  // ULA, loopback, link-local, multicast, NAT64 and other special-purpose ranges.
-  const first = Number.parseInt(host.split(":")[0] || "0", 16);
-  if (!Number.isFinite(first) || first < 0x2000 || first > 0x3fff) return false;
-  const groups = host.split(":");
-  if (first === 0x2002 || (first === 0x2001 && [0x0000, 0x0010, 0x0db8].includes(Number.parseInt(groups[1] || "0", 16)))) return false;
-  return true;
-}
-function hostMatchesRule(host, rule) {
-  const normalized = String(rule).trim().toLowerCase();
-  if (!normalized) return false;
-  if (normalized === "*") return true;
-  if (normalized.startsWith("*.")) return host.endsWith(normalized.slice(1)) && host !== normalized.slice(2);
-  return host === normalized;
-}
-function validateTarget(rawUrl, config) {
+/* ----------------------------- Target URL validation ----------------------------- */
+function validateTarget(rawUrl) {
   let target;
   try { target = new URL(rawUrl); } catch { throw new ProxyError("INVALID_URL", "Target URL must be an absolute URL", 400); }
   if (!(["http:", "https:"].includes(target.protocol))) throw new ProxyError("UNSUPPORTED_PROTOCOL", "Only HTTP and HTTPS targets are supported", 400);
   if (target.username || target.password) throw new ProxyError("URL_CREDENTIALS_BLOCKED", "Credentials inside target URLs are not allowed", 400);
-  const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".test") || host.endsWith(".invalid") || host.endsWith(".example") || host === "home.arpa" || host.endsWith(".home.arpa") || host === "metadata.google.internal" || host === "metadata" || host === "instance-data") {
-    throw new ProxyError("PRIVATE_TARGET_BLOCKED", "Local and metadata destinations are blocked", 403);
-  }
-  if (host.includes(":")) {
-    if (!ipv6IsPublic(host)) throw new ProxyError("PRIVATE_TARGET_BLOCKED", "Private or reserved IP destinations are blocked", 403);
-  } else if (/^\d+(?:\.\d+){0,3}$/.test(host) && !ipv4IsPublic(host)) {
-    throw new ProxyError("PRIVATE_TARGET_BLOCKED", "Private or reserved IP destinations are blocked", 403);
-  }
-  if (config.blocklist.some((rule) => hostMatchesRule(host, rule))) throw new ProxyError("TARGET_BLOCKED", "Target host is blocklisted", 403);
-  if (!config.allowlist.includes("*") && !config.allowlist.some((rule) => hostMatchesRule(host, rule))) {
-    throw new ProxyError("TARGET_NOT_ALLOWED", `Target host is not allowlisted: ${host}`, 403);
-  }
   return target;
 }
 
@@ -299,18 +216,6 @@ function normalizeOrigin(value) {
   if (!value) return "no-origin";
   try { const url = new URL(value); return `${url.protocol}//${url.host}`; } catch { return "invalid-origin"; }
 }
-async function checkRateLimits(env, config, request, sessionId) {
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const origin = normalizeOrigin(request.headers.get("Origin"));
-  const checks = [
-    { key: sessionId ? `session:${sessionId}` : `client:${ip}`, label: "session", limit: config.rate.session },
-    { key: `origin:${origin}`, label: "origin", limit: config.rate.origin },
-    { key: "global:all", label: "global", limit: config.rate.global }
-  ];
-  const result = await stateCall(env, "rate:central", { op: "rate_multi", checks, windowSeconds: 60 });
-  if (!result.allowed) throw new ProxyError("RATE_LIMITED", `${result.bucket} rate limit exceeded`, 429, { bucket: result.bucket, retryAfter: result.retryAfter });
-}
-
 function newSessionId() {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -488,41 +393,13 @@ function responseHeadersFromUpstream(upstream, finalUrl, cookieLines, includePro
   }
   return headers;
 }
-function limitedStream(body, maxBytes, abortController, clearTimer) {
-  if (!body) return null;
-  const reader = body.getReader();
-  let total = 0;
-  return new ReadableStream({
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-        if (done) { clearTimer(); controller.close(); return; }
-        total += value.byteLength;
-        if (total > maxBytes) {
-          abortController.abort("response size limit exceeded");
-          await reader.cancel("response size limit exceeded");
-          clearTimer();
-          controller.error(new Error("Response size limit exceeded"));
-          return;
-        }
-        controller.enqueue(value);
-      } catch (error) { clearTimer(); controller.error(error); }
-    },
-    async cancel(reason) { clearTimer(); abortController.abort(reason); try { await reader.cancel(reason); } catch { /* noop */ } }
-  });
-}
-async function performUpstream({ url, method, headers, body, redirectMode, sessionId, mode, config, env, requestId, timeoutMs, service }) {
-  let current = validateTarget(url, config);
+async function performUpstream({ url, method, headers, body, redirectMode, sessionId, mode, config, env, requestId, service }) {
+  let current = validateTarget(url);
   let currentMethod = method.toUpperCase();
   if (!["GET", "POST", "OPTIONS", "HEAD", "PUT", "PATCH", "DELETE"].includes(currentMethod)) throw new ProxyError("METHOD_NOT_ALLOWED", "Unsupported HTTP method", 405);
-  const redirectLimit = config.maxRedirects;
   let redirects = 0;
   const allCookieLines = [];
   let upstream;
-  let timer;
-  const controller = new AbortController();
-  const clearTimer = () => { if (timer) clearTimeout(timer); timer = null; };
-  timer = setTimeout(() => controller.abort("upstream timeout"), timeoutMs);
   let requestHeaders = new Headers(headers);
   let requestBody = body;
   const sessionOrigin = () => `${current.protocol}//${current.host}`;
@@ -542,8 +419,7 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
         method: currentMethod,
         headers: fetchHeaders,
         body: ["GET", "HEAD"].includes(currentMethod) ? undefined : requestBody,
-        redirect: "manual",
-        signal: controller.signal
+        redirect: "manual"
       });
       const cookies = splitSetCookieHeaders(upstream.headers);
       if (cookies.length) {
@@ -559,12 +435,8 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
       }
       if (redirectMode !== "follow") throw new ProxyError("INVALID_REDIRECT_MODE", "redirect must be manual, follow or error", 400);
       if (!location) break;
-      if (redirects >= redirectLimit) {
-        try { await upstream.body?.cancel("redirect limit reached"); } catch { /* noop */ }
-        throw new ProxyError("TOO_MANY_REDIRECTS", "Maximum redirect count exceeded", 502, { maxRedirects: redirectLimit });
-      }
       try { await upstream.body?.cancel("following redirect"); } catch { /* noop */ }
-      const next = validateTarget(new URL(location, current).href, config);
+      const next = validateTarget(new URL(location, current).href);
       if (next.origin !== current.origin) {
         for (const name of [...requestHeaders.keys()]) {
           if (name === "authorization" || name === "cookie" || name === "x-api-key" || /(?:token|secret|api-key)$/i.test(name)) {
@@ -577,27 +449,18 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
       current = next;
       redirects++;
     }
-    const contentLength = Number(upstream.headers.get("content-length"));
-    if (Number.isFinite(contentLength) && contentLength > config.maxResponseBytes) {
-      clearTimer();
-      try { await upstream.body?.cancel("response too large"); } catch { /* noop */ }
-      throw new ProxyError("RESPONSE_TOO_LARGE", "Upstream response exceeds configured size limit", 502, { maxResponseBytes: config.maxResponseBytes });
-    }
     const includeProxyHeaders = mode !== "passthrough";
     const headersOut = responseHeadersFromUpstream(upstream, current.href, allCookieLines, includeProxyHeaders);
     headersOut.set("X-Request-ID", requestId);
     if (upstream.headers.has("retry-after")) headersOut.set("Retry-After", upstream.headers.get("retry-after"));
-    let responseBody = null;
-    if (currentMethod !== "HEAD" && upstream.status !== 204 && upstream.status !== 304 && upstream.body) {
-      responseBody = limitedStream(upstream.body, config.maxResponseBytes, controller, clearTimer);
-    } else clearTimer();
+    const responseBody = currentMethod !== "HEAD" && upstream.status !== 204 && upstream.status !== 304
+      ? upstream.body
+      : null;
     let result = new Response(responseBody, { status: upstream.status, statusText: upstream.statusText, headers: headersOut });
     if (service?.postprocess) result = await service.postprocess({ response: result, finalUrl: current.href, redirects, requestId });
     return { response: result, finalUrl: current.href, redirects, upstreamStatus: upstream.status, cookieLines: allCookieLines };
   } catch (error) {
-    clearTimer();
     if (error instanceof ProxyError) throw error;
-    if (controller.signal.aborted) throw new ProxyError("UPSTREAM_TIMEOUT", "Upstream request timed out or exceeded a streaming limit", 504, { timeoutMs });
     throw new ProxyError("UPSTREAM_FETCH_FAILED", "Could not fetch the upstream destination", 502, { cause: error?.message || "network error" });
   }
 }
@@ -655,9 +518,8 @@ async function executeProxy(request, env, config, descriptor, requestId, ctx) {
     if (!sessionState.exists) throw new ProxyError("SESSION_NOT_FOUND", "Create a session with POST /api/session first", 404);
   }
   const method = String(descriptor.method || request.method || "GET").toUpperCase();
-  const target = validateTarget(descriptor.url, config);
+  const target = validateTarget(descriptor.url);
   const headers = buildUpstreamHeaders(descriptor.headers || request.headers, config, descriptor.serviceHeaders || {});
-  await checkRateLimits(env, config, request, sessionId);
   const cacheTtl = numberFrom(descriptor.cacheTtl, 0, 0, 3600);
   const cacheEnabled = cacheTtl > 0 && method === "GET" && mode !== "session" && !headers.has("authorization") && !headers.has("cookie") && typeof caches !== "undefined" && caches.default;
   const cacheKey = cacheEnabled ? await makeCacheKey(request, target.href, mode, headers) : null;
@@ -674,13 +536,12 @@ async function executeProxy(request, env, config, descriptor, requestId, ctx) {
   }
   if (descriptor.jsonBody && !headers.has("content-type")) headers.set("content-type", "application/json; charset=utf-8");
   if (descriptor.body === undefined && !["GET", "HEAD"].includes(method) && descriptor.useIncomingBody) {
-    const raw = await readLimited(request, config.maxRequestBytes);
-    descriptor.body = raw.length ? raw : undefined;
+    const raw = await request.arrayBuffer();
+    descriptor.body = raw.byteLength ? raw : undefined;
   }
-  const timeoutMs = numberFrom(descriptor.timeoutMs, config.timeoutMs, 100, 120000);
   const result = await performUpstream({
     url: target.href, method, headers, body: descriptor.body, redirectMode: descriptor.redirect || "follow",
-    sessionId, mode, config, env, requestId, timeoutMs, service: descriptor.service
+    sessionId, mode, config, env, requestId, service: descriptor.service
   });
   let response = mode === "passthrough" ? result.response : withCors(result.response, request, config);
   if (cacheKey) {
@@ -708,14 +569,14 @@ async function handleEnvelope(request, env, config, requestId, ctx) {
   const mode = normalizeMode(payload.mode, payload.service ? "service" : "cors");
   if (mode === "service" || payload.service) {
     const serviceDescriptor = await resolveService(payload, request);
-    descriptor = { ...serviceDescriptor, mode: "service", sessionId: payload.sessionId, redirect: payload.redirect, timeoutMs: payload.timeoutMs, cacheTtl: payload.cacheTtl };
+    descriptor = { ...serviceDescriptor, mode: "service", sessionId: payload.sessionId, redirect: payload.redirect, cacheTtl: payload.cacheTtl };
   } else {
     if (!payload.url) throw new ProxyError("URL_REQUIRED", "Envelope requires an absolute url", 400);
     descriptor = {
       url: String(payload.url), method: String(payload.method || "GET"), headers: payload.headers || {},
       body: payloadBody(payload), jsonBody: payload.body !== null && typeof payload.body === "object" && payload.bodyBase64 === undefined,
       mode, sessionId: payload.sessionId, redirect: payload.redirect,
-      timeoutMs: payload.timeoutMs, cacheTtl: payload.cacheTtl
+      cacheTtl: payload.cacheTtl
     };
   }
   return executeProxy(request, env, config, descriptor, requestId, ctx);
@@ -725,7 +586,7 @@ async function handlePathProxy(request, env, config, requestId, prefix, mode, ct
   authenticate(request, env);
   const target = parsePathTarget(new URL(request.url).pathname, prefix) || new URL(request.url).searchParams.get("url");
   if (!target) throw new ProxyError("URL_REQUIRED", `Use ${prefix}<absolute-url>`, 400);
-  const body = ["GET", "HEAD"].includes(request.method) ? undefined : await readLimited(request, config.maxRequestBytes);
+  const body = ["GET", "HEAD"].includes(request.method) ? undefined : await request.arrayBuffer();
   return executeProxy(request, env, config, {
     url: target,
     method: request.method,
@@ -748,8 +609,8 @@ async function handleServicePath(request, env, config, requestId, ctx) {
   for (const [key, value] of Object.entries(params)) if (key.startsWith("_") || key === "api_key") delete params[key];
   const payload = { service: serviceName, op, params };
   if (!["GET", "HEAD"].includes(request.method)) {
-    const bytes = await readLimited(request, config.maxRequestBytes);
-    if (bytes.length) payload.body = new TextDecoder().decode(bytes);
+    const bytes = await request.arrayBuffer();
+    if (bytes.byteLength) payload.body = new TextDecoder().decode(bytes);
   }
   const serviceDescriptor = await resolveService(payload, request);
   return executeProxy(request, env, config, {
@@ -853,7 +714,6 @@ async function handleSession(request, env, config, requestId) {
   const url = new URL(request.url);
   if (url.pathname === "/api/session") {
     if (request.method !== "POST") return errorResponse("METHOD_NOT_ALLOWED", "Use POST /api/session to create a session", 405);
-    await checkRateLimits(env, config, request, "");
     const id = newSessionId();
     await stateCall(env, `session:${id}`, { op: "session_create", ttlSeconds: config.sessionTtlSeconds });
     return withCors(json({ ok: true, sessionId: id, expiresIn: config.sessionTtlSeconds }, 201), request, config);
@@ -901,7 +761,6 @@ async function handleWebSocket(request, env, config, ctx) {
   server.addEventListener("message", (event) => {
     const work = (async () => {
       let items;
-      if (String(event.data).length > 65536) { server.send(JSON.stringify({ ok: false, error: "message_too_large" })); return; }
       try { items = JSON.parse(String(event.data)); } catch { server.send(JSON.stringify({ ok: false, error: "invalid_json" })); return; }
       if (!Array.isArray(items)) items = [items];
       if (items.length > 5) { server.send(JSON.stringify({ ok: false, error: "batch_limit_5" })); return; }
@@ -911,8 +770,7 @@ async function handleWebSocket(request, env, config, ctx) {
           const id = makeRequestId();
           const payload = { ...item, mode: item.mode || "cors" };
           const target = payload.service ? await resolveService(payload, pseudoRequest) : { url: payload.url, method: payload.method, headers: payload.headers || {}, body: payloadBody(payload), mode: payload.mode, sessionId: payload.sessionId, redirect: payload.redirect };
-          const wsConfig = { ...config, maxResponseBytes: Math.min(config.maxResponseBytes, 256 * 1024) };
-          const response = await executeProxy(pseudoRequest, env, wsConfig, target, id);
+          const response = await executeProxy(pseudoRequest, env, config, target, id);
           const body = await response.arrayBuffer();
           server.send(JSON.stringify({ ok: true, requestId: id, status: response.status, headers: Object.fromEntries(response.headers), bodyBase64: bytesToBase64(new Uint8Array(body)) }));
         } catch (error) { server.send(JSON.stringify({ ok: false, error: error.code || "proxy_error", message: error.message })); }
@@ -989,54 +847,9 @@ export class StateStore {
     try {
       let result;
       switch (data.op) {
-        case "rate_multi": {
-          const windowMs = Math.max(1000, Number(data.windowSeconds || 60) * 1000);
-          result = await this.ctx.storage.transaction(async (txn) => {
-            const key = "proxy_state";
-            const state = await txn.get(key) || { buckets: {}, stats: { total: 0, origins: {} } };
-            const buckets = state.buckets || {};
-            for (const [bucketKey, value] of Object.entries(buckets)) {
-              if (!value || now - value.windowStart > windowMs * 2) delete buckets[bucketKey];
-            }
-            let denial = null;
-            for (const check of data.checks || []) {
-              const windowStart = Math.floor(now / windowMs) * windowMs;
-              const previous = buckets[check.key];
-              const current = previous && previous.windowStart === windowStart ? previous.count + 1 : 1;
-              buckets[check.key] = { windowStart, count: current };
-              const retryAfter = Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
-              if (current > Number(check.limit || 1) && !denial) denial = { bucket: check.label, retryAfter };
-              if (check.label === "origin") {
-                const keyName = check.key.slice("origin:".length);
-                const old = state.stats.origins[keyName] || { requests: 0, lastSeen: now };
-                state.stats.origins[keyName] = { requests: old.requests + 1, lastSeen: now };
-              }
-            }
-            state.stats.total = (state.stats.total || 0) + 1;
-            const originEntries = Object.entries(state.stats.origins || {}).sort((a, b) => b[1].lastSeen - a[1].lastSeen).slice(0, 100);
-            state.stats.origins = Object.fromEntries(originEntries);
-            state.buckets = buckets;
-            await txn.put(key, state);
-            return denial ? { allowed: false, ...denial } : { allowed: true };
-          });
-          break;
-        }
         case "stats_get": {
           const state = await this.ctx.storage.get("proxy_state") || { stats: { total: 0, origins: {} } };
           result = state.stats || { total: 0, origins: {} };
-          break;
-        }
-        case "rate": {
-          const windowMs = Math.max(1000, Number(data.windowSeconds || 60) * 1000);
-          result = await this.ctx.storage.transaction(async (txn) => {
-            const key = `rate:${data.bucket}`;
-            const windowStart = Math.floor(now / windowMs) * windowMs;
-            const previous = await txn.get(key);
-            const current = previous && previous.windowStart === windowStart ? previous.count + 1 : 1;
-            await txn.put(key, { windowStart, count: current });
-            const retryAfter = Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
-            return { allowed: current <= Number(data.limit || 1), remaining: Math.max(0, Number(data.limit || 1) - current), retryAfter };
-          });
           break;
         }
         case "session_create": {

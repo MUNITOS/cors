@@ -1,6 +1,6 @@
 # MUNITOS CORS Gateway
 
-دروازهٔ CORS مبتنی بر **Cloudflare Workers** با مدیریت Session و Cookie Jar سمت سرور، کنترل Redirect، Streaming، محدودیت مصرف، Service Registry، SDK مرورگر و WebSocket برای درخواست‌های دسته‌ای.
+دروازهٔ CORS مبتنی بر **Cloudflare Workers** با مدیریت Session و Cookie Jar سمت سرور، کنترل Redirect، Streaming، کنترل مصرف منابع، Service Registry، SDK مرورگر و WebSocket برای درخواست‌های دسته‌ای.
 
 > **ساختار پروژه عمداً Flat و پنج‌فایلی است.** هر پنج فایل مستقیماً در ریشهٔ مخزن GitHub قرار می‌گیرند؛ پوشهٔ `src` یا پوشهٔ والد را آپلود نکنید.
 
@@ -15,88 +15,25 @@
 
 ---
 
-## ۱. نصب روی Cloudflare از طریق GitHub
+## ۱. آدرس Gateway و مقصدهای قابل‌استفاده
 
-1. فایل ZIP را استخراج کنید. باید همین پنج فایل را مستقیماً ببینید.
-2. یک Repository در GitHub بسازید و **خود پنج فایل** را در ریشهٔ Repository آپلود کنید.
-3. در Cloudflare وارد **Workers & Pages → Create application → GitHub** شوید.
-4. حساب GitHub را متصل و Repository را انتخاب کنید.
-5. تنظیمات Build را به این شکل قرار دهید:
-
-   | تنظیم | مقدار |
-   |---|---|
-   | Root directory | `/` (ریشهٔ Repository) |
-   | Build command | `npm test` |
-   | Deploy command | `npm run deploy` |
-
-6. گزینهٔ **Save and Deploy** را بزنید. نام Worker باید با مقدار `name` در `wrangler.jsonc` یعنی `munitos-cors-gateway` هماهنگ باشد.
-7. پس از Deploy، آدرس Worker شبیه `https://munitos-cors-gateway.<subdomain>.workers.dev` خواهد بود.
-8. سلامت سرویس را در این مسیر بررسی کنید:
+آدرس فعال سرویس:
 
 ```text
-https://YOUR-WORKER.workers.dev/health
+https://cors.mwqarjlalyh-938.workers.dev
 ```
 
-پاسخ سالم شبیه این است:
+برای بررسی سلامت:
 
-```json
-{
-  "ok": true,
-  "service": "MUNITOS CORS Gateway",
-  "version": "1.1.0",
-  "durableState": true,
-  "services": ["jsonplaceholder"]
-}
+```text
+GET https://cors.mwqarjlalyh-938.workers.dev/health
 ```
 
-**ساخت منابع:** Binding و کلاس Durable Object به نام `StateStore` در `wrangler.jsonc` تعریف شده‌اند. Wrangler از بخش `exports` برای ثبت Durable Object با SQLite استفاده می‌کند؛ بنابراین برای این نسخه نیازی به ساخت دستی D1، KV، Redis، شناسهٔ دیتابیس یا Namespace نیست. وضعیت Session، Cookie Jar و Rate Limit در Durable Object ذخیره می‌شود.
+پاسخ سالم شامل `ok: true`، نسخهٔ سرویس، وضعیت Durable Object و نام سرویس‌های ثبت‌شده است.
 
-### اجرای محلی (اختیاری)
+**هیچ ثبت قبلی برای دامنهٔ مقصد لازم نیست.** هر نشانی عمومی HTTP یا HTTPS را می‌توان مستقیماً در درخواست قرار داد؛ هیچ تنظیم دامنهٔ مقصد یا فهرست مجاز/مسدود در فایل پیکربندی وجود ندارد.
 
-Node.js و npm لازم است. در پوشهٔ پروژه اجرا کنید:
-
-```bash
-npm install --no-package-lock
-npm test
-npm run dev
-```
-
-برای Deploy دستی:
-
-```bash
-npm run deploy
-```
-
-`npm install --no-package-lock` از ساخت `package-lock.json` جلوگیری می‌کند تا پوشه همچنان پنج فایل اصلی داشته باشد. اجرای Deploy واقعی به احراز هویت Cloudflare نیاز دارد.
-
----
-
-## ۲. قبل از اولین استفاده: دامنه‌های مجاز
-
-برای جلوگیری از تبدیل‌شدن سرویس به Open Proxy، مقصدهای پیش‌فرض محدود شده‌اند. در `wrangler.jsonc` مقدار `vars.CONFIG_YAML` را پیدا کنید. در نسخهٔ فعلی فقط این دامنه مجاز است:
-
-```yaml
-target_allowlist:
-  - jsonplaceholder.typicode.com
-```
-
-دامنهٔ API خود را به فهرست اضافه کنید و دوباره Deploy کنید:
-
-```yaml
-target_allowlist:
-  - jsonplaceholder.typicode.com
-  - api.example.com
-  - services.example.org
-```
-
-برای مسدودکردن مقصد مشخص از `target_blocklist` استفاده کنید:
-
-```yaml
-target_blocklist:
-  - blocked.example.com
-```
-
-Blocklist بر Allowlist اولویت دارد. در تنظیمات مقصد، فقط دامنه‌هایی را وارد کنید که اجازهٔ استفاده از آن‌ها را دارید.
+در این نسخه فیلتر IPهای خصوصی/شبکهٔ داخلی، Rate Limit، سقف حجم درخواست و پاسخ، Timeout برنامه و سقف تعداد Redirect حذف شده‌اند. در حالت `follow`، زنجیرهٔ Redirect بدون سقف شمارشی در سطح برنامه دنبال می‌شود. محدودیت‌های ذاتی زمان اجرا و شبکهٔ Cloudflare مستقل از این کد همچنان برقرارند.
 
 ### کلید API اختیاری
 
@@ -114,12 +51,12 @@ X-API-Key: YOUR_PROXY_SECRET
 
 ---
 
-## ۳. سریع‌ترین روش استفاده
+## ۲. سریع‌ترین روش استفاده
 
 ابتدا آدرس Worker را در برنامه تعریف کنید:
 
 ```js
-const PROXY = 'https://YOUR-WORKER.workers.dev';
+const PROXY = 'https://cors.mwqarjlalyh-938.workers.dev';
 ```
 
 ### مثال اول: GET ساده
@@ -184,7 +121,6 @@ console.log('Upstream result:', result);
 | `bodyBase64` | بدنهٔ باینری Base64؛ در صورت وجود بر `body` اولویت دارد |
 | `sessionId` | شناسهٔ Cookie Jar برای حالت `session` |
 | `redirect` | یکی از `manual`، `follow` یا `error` |
-| `timeoutMs` | Timeout اختصاصی درخواست، در محدودهٔ تنظیمات Worker |
 | `cacheTtl` | مدت Cache برای GET، از ۱ تا ۳۶۰۰ ثانیه |
 | `service`، `op`، `params` | انتخاب Service و عملیات آن |
 
@@ -207,13 +143,13 @@ console.log(data);
 ### مثال cURL
 
 ```bash
-curl 'https://YOUR-WORKER.workers.dev/cors/https%3A%2F%2Fjsonplaceholder.typicode.com%2Fposts%2F1'
+curl 'https://cors.mwqarjlalyh-938.workers.dev/cors/https%3A%2F%2Fjsonplaceholder.typicode.com%2Fposts%2F1'
 ```
 
 برای Envelope:
 
 ```bash
-curl 'https://YOUR-WORKER.workers.dev/api/proxy' \
+curl 'https://cors.mwqarjlalyh-938.workers.dev/api/proxy' \
   -H 'Content-Type: application/json' \
   --data '{"url":"https://jsonplaceholder.typicode.com/posts/1","method":"GET","mode":"cors"}'
 ```
@@ -222,7 +158,7 @@ curl 'https://YOUR-WORKER.workers.dev/api/proxy' \
 
 ---
 
-## ۴. Endpointها و حالت‌های عملکرد
+## ۳. Endpointها و حالت‌های عملکرد
 
 ### دو شکل اصلی API
 
@@ -256,7 +192,7 @@ curl 'https://YOUR-WORKER.workers.dev/api/proxy' \
 
 ---
 
-## ۵. مدیریت هدرها و CORS
+## ۴. مدیریت هدرها و CORS
 
 ### هدرهای درخواست
 
@@ -300,7 +236,7 @@ Gateway هدرهای زیر را متناسب با تنظیمات تولید م�
 
 ---
 
-## ۶. Session و Cookie Jar سمت سرور
+## ۵. Session و Cookie Jar سمت سرور
 
 ### ساخت Session
 
@@ -370,12 +306,12 @@ const response = await fetch(`${PROXY}/session/${encodeURIComponent(target)}`, {
 
 ---
 
-## ۷. JavaScript SDK خودکار (Fetch و XHR)
+## ۶. JavaScript SDK خودکار (Fetch و XHR)
 
 برای صفحه‌ای که Origin آن در `cors.origins` مجاز شده، اسکریپت زیر را اضافه کنید:
 
 ```html
-<script src="https://YOUR-WORKER.workers.dev/sdk.js"></script>
+<script src="https://cors.mwqarjlalyh-938.workers.dev/sdk.js"></script>
 ```
 
 SDK به‌صورت خودکار نصب می‌شود. پس از آن درخواست‌های Cross-Origin با Fetch و XMLHttpRequest از Gateway عبور می‌کنند:
@@ -389,7 +325,7 @@ console.log(post);
 برای انتخاب Session:
 
 ```js
-const created = await fetch('https://YOUR-WORKER.workers.dev/api/session', {
+const created = await fetch('https://cors.mwqarjlalyh-938.workers.dev/api/session', {
   method: 'POST'
 });
 const { sessionId } = await created.json();
@@ -408,11 +344,11 @@ MUNITOS_CORS.setSession(sessionId);
 | `MUNITOS_CORS.install()` | نصب Interceptor برای Fetch و XHR |
 | `MUNITOS_CORS.restore()` | بازگرداندن Fetch و XHR به رفتار اصلی صفحه |
 
-SDK درخواست‌های Cross-Origin را هنگام فعال‌بودن Interceptor به `/cors/` یا در صورت انتخاب Session به `/session/` می‌فرستد. مقصد همچنان باید در `target_allowlist` مجاز باشد. **از SDK مرورگر همراه Secret مشترک `API_KEY` استفاده نکنید.**
+SDK درخواست‌های Cross-Origin را هنگام فعال‌بودن Interceptor به `/cors/` یا در صورت انتخاب Session به `/session/` می‌فرستد. برای مقصدهای عمومی ثبت دامنه لازم نیست. **از SDK مرورگر همراه Secret مشترک `API_KEY` استفاده نکنید.**
 
 ---
 
-## ۸. Service Registry
+## ۷. Service Registry
 
 Service Registry اجازه می‌دهد برای یک API مشخص، عملیات نام‌گذاری‌شده بسازید. هر Service می‌تواند `preprocess`، `postprocess` و عملیات اختصاصی (`ops`) داشته باشد.
 
@@ -456,13 +392,13 @@ myService: {
 }
 ```
 
-`preprocess` مشخصات درخواست مقصد را می‌سازد و می‌تواند ورودی را اعتبارسنجی کند. `postprocess` پاسخ نهایی را تغییر می‌دهد. برای Service جدید، دامنهٔ API مقصد را نیز به `target_allowlist` اضافه کنید.
+`preprocess` مشخصات درخواست مقصد را می‌سازد و می‌تواند ورودی را اعتبارسنجی کند. `postprocess` پاسخ نهایی را تغییر می‌دهد. برای Service جدید، کافی است تعریف سرویس و عملیات آن را به `SERVICE_REGISTRY` اضافه کنید؛ مقصد عمومی نیاز به ثبت جداگانه ندارد.
 
 به‌دلیل محدودیت پنج فایل، تعریف Serviceها فعلاً داخل `index.js` قرار دارد؛ افزودن Service جدید نیازمند ساخت فایل جداگانه نیست.
 
 ---
 
-## ۹. WebSocket برای درخواست‌های دسته‌ای (اختیاری)
+## ۸. WebSocket برای درخواست‌های دسته‌ای (اختیاری)
 
 Endpoint:
 
@@ -473,7 +409,7 @@ GET /ws/batch
 پس از Upgrade، یک شیء JSON یا آرایه‌ای با حداکثر پنج درخواست بفرستید:
 
 ```js
-const socket = new WebSocket('wss://YOUR-WORKER.workers.dev/ws/batch');
+const socket = new WebSocket('wss://cors.mwqarjlalyh-938.workers.dev/ws/batch');
 
 socket.addEventListener('open', () => {
   socket.send(JSON.stringify([
@@ -493,64 +429,45 @@ socket.addEventListener('message', (event) => {
 محدودیت‌های WebSocket:
 
 - حداکثر پنج درخواست در هر Batch
-- حداکثر ۶۴ کیلوبایت برای پیام ورودی
-- حداکثر ۲۵۶ کیلوبایت برای پاسخ هر درخواست
+- سقف حجمی اختصاصی برای پیام ورودی یا پاسخ در کد Gateway اعمال نمی‌شود
 - در صورت فعال‌بودن `API_KEY`، کلاینت باید بتواند هدر `X-API-Key` را در Handshake بفرستد؛ WebSocket بومی مرورگر اجازهٔ تنظیم هدر دلخواه در Handshake را نمی‌دهد. برای این حالت از کلاینت Server-side استفاده کنید.
 
 ---
 
-## ۱۰. Cache، آمار، Timeout و Rate Limit
+## ۹. Cache و آمار
 
 - `GET /api/metrics`: آمار درخواست‌ها و تجمیع Originها؛ نیازمند API Key است.
 - Cache پاسخ GET: با `cacheTtl` از ۱ تا ۳۶۰۰ ثانیه فعال می‌شود. پاسخ‌های خصوصی، دارای Cookie یا احراز هویت و پاسخ‌هایی با سیاست `no-store` یا `no-cache` وارد Cache نمی‌شوند.
 - `X-Proxy-Cache`: هنگام درخواست Cache، وضعیت `HIT` یا `MISS` را نشان می‌دهد.
-- Timeout پیش‌فرض مقصد: ۱۵ ثانیه.
-- سقف پیش‌فرض Body ورودی: ۱۰ MiB.
-- سقف پیش‌فرض Response: ۲۵ MiB.
-- حداکثر Redirect پیش‌فرض: ۵ مرحله.
 - عمر پیش‌فرض Session: هفت روز.
-- Rate Limit در بازه‌های ثابت ۶۰ ثانیه‌ای اعمال می‌شود: ۶۰ درخواست برای هر Session/Client، تعداد ۳۰۰ برای هر Origin و ۱۰۰۰ درخواست کلی.
-
-اگر Session ارسال نشده باشد، Bucket اول بر اساس IP کلاینت Cloudflare محاسبه می‌شود. هنگام رد درخواست، Gateway کد `429` و هدر `Retry-After` را برمی‌گرداند. اگر مقصد خودش `Retry-After` بدهد، آن هدر به کلاینت منتقل می‌شود؛ Gateway به‌صورت خودکار Retry یا Sleep انجام نمی‌دهد و تصمیم Retry با برنامهٔ فراخواننده است.
+- اگر مقصد خودش `Retry-After` بفرستد، Gateway همان هدر را به کلاینت منتقل می‌کند؛ Gateway بر اساس آن Retry یا Sleep انجام نمی‌دهد.
 
 ### سه حالت Redirect
 
 | مقدار | رفتار |
 |---|---|
 | `manual` | Redirect را دنبال نمی‌کند و `Location` را به فراخواننده نشان می‌دهد |
-| `follow` | Redirectها را تا سقف `max_redirects` دنبال می‌کند |
+| `follow` | Redirectها را بدون سقف شمارشی در سطح برنامه دنبال می‌کند |
 | `error` | هر پاسخ 3xx را خطا می‌داند |
 
 در Redirect بین دو Origin متفاوت، اطلاعات محرمانه مثل Authorization، Cookie و کلیدهای API از درخواست بعدی حذف می‌شوند.
 
-### محدودیت اندازهٔ Response در حالت Streaming
-
-اگر مقصد `Content-Length` بزرگ‌تر از سقف اعلام کند، Gateway قبل از شروع Stream خطای JSON با کد `RESPONSE_TOO_LARGE` می‌دهد. اگر مقصد Content-Length ندهد و بدنه هنگام Streaming از سقف عبور کند، Stream بعد از شروع پاسخ قطع می‌شود؛ در این وضعیت دیگر امکان جایگزین‌کردن Status و Header با JSON خطا وجود ندارد و کلاینت خطای خواندن Stream می‌بیند.
 
 ---
 
-## ۱۱. تنظیمات اصلی
+## ۱۰. تنظیمات اصلی
 
 تنظیمات YAML داخل رشتهٔ `vars.CONFIG_YAML` در `wrangler.jsonc` قرار دارد. مقادیر مهم:
 
 | کلید | مقدار پیش‌فرض | کاربرد |
 |---|---:|---|
-| `timeout_ms` | `15000` | Timeout پیش‌فرض؛ بازهٔ مجاز ۱۰۰ تا ۱۲۰۰۰۰ میلی‌ثانیه |
-| `max_request_bytes` | `10485760` | سقف درخواست ورودی |
-| `max_response_bytes` | `26214400` | سقف Response |
-| `max_redirects` | `5` | حداکثر Redirect؛ بازهٔ ۰ تا ۱۰ |
 | `session_ttl_seconds` | `604800` | عمر Session بر حسب ثانیه |
-| `rate_limit.session_per_minute` | `60` | سهمیه Session یا Client در دقیقه |
-| `rate_limit.origin_per_minute` | `300` | سهمیه Origin در دقیقه |
-| `rate_limit.global_per_minute` | `1000` | سهمیه کلی در دقیقه |
 | `cors.origins` | `['*']` | Originهای مجاز مرورگر |
 | `cors.allow_methods` | متدهای HTTP | متدهای مجاز CORS |
 | `cors.allow_headers` | هدرهای متداول | هدرهای مجاز Preflight |
 | `cors.expose_headers` | Metadataهای Proxy | هدرهای قابل خواندن از JavaScript |
 | `cors.max_age` | `86400` | زمان Cache شدن Preflight |
 | `cors.credentials` | `false` | اجازهٔ Credentials برای Originهای دقیق |
-| `target_allowlist` | دامنهٔ JSONPlaceholder | دامنه‌های مقصد مجاز |
-| `target_blocklist` | `[]` | دامنه‌های مقصد مسدود |
 | `forward_headers` | هدرهای متداول | هدرهایی که اجازهٔ فوروارد دارند |
 | `log` | `true` | ثبت لاگ ساختاریافته با Redact هدرهای حساس |
 
@@ -558,7 +475,7 @@ Parser داخلی، زیرمجموعهٔ سادهٔ YAML شامل Map تو در 
 
 ---
 
-## ۱۲. شکل پاسخ و خطاها
+## ۱۱. شکل پاسخ و خطاها
 
 ### پاسخ موفق
 
@@ -572,8 +489,8 @@ Parser داخلی، زیرمجموعهٔ سادهٔ YAML شامل Map تو در 
 {
   "ok": false,
   "error": {
-    "code": "TARGET_NOT_ALLOWED",
-    "message": "Target host is not allowlisted: example.com"
+    "code": "UPSTREAM_FETCH_FAILED",
+    "message": "Could not fetch the upstream destination"
   }
 }
 ```
@@ -584,39 +501,30 @@ Parser داخلی، زیرمجموعهٔ سادهٔ YAML شامل Map تو در 
 |---|---|
 | `INVALID_URL` | URL ورودی نامعتبر است |
 | `UNSUPPORTED_PROTOCOL` | فقط HTTP و HTTPS پشتیبانی می‌شوند |
-| `PRIVATE_TARGET_BLOCKED` | مقصد داخلی یا خصوصی مسدود شده است |
-| `TARGET_NOT_ALLOWED` | دامنه در Allowlist نیست |
-| `TARGET_BLOCKED` | مقصد در Blocklist است |
 | `UNAUTHORIZED` | API Key نامعتبر یا غایب است |
 | `SESSION_REQUIRED` | برای Mode سشن، شناسه لازم است |
 | `SESSION_NOT_FOUND` | Session پیدا نشد یا منقضی شده است |
-| `RATE_LIMITED` | سهمیهٔ درخواست تمام شده است |
-| `REQUEST_TOO_LARGE` | بدنهٔ درخواست از سقف بزرگ‌تر است |
-| `RESPONSE_TOO_LARGE` | اندازهٔ پاسخ از سقف اعلام‌شده بزرگ‌تر است |
-| `UPSTREAM_TIMEOUT` | مقصد در زمان تعیین‌شده پاسخ نداده است |
 | `UPSTREAM_FETCH_FAILED` | دریافت پاسخ از مقصد ناموفق بوده است |
 | `UPSTREAM_REDIRECT` | حالت Redirect روی `error` است و مقصد Redirect داده است |
-| `TOO_MANY_REDIRECTS` | تعداد Redirect از سقف گذشته است |
 | `CONFIG_INVALID` | پیکربندی Worker نامعتبر است |
 
-در خطاهای Rate Limit، هدر `Retry-After` زمان تقریبی انتظار را اعلام می‌کند.
 
 ---
 
-## ۱۳. نکات امنیتی و محدودیت‌های شناخته‌شده
+## ۱۲. نکات امنیتی و محدودیت‌های شناخته‌شده
 
-1. Allowlist مقصدها را محدود نگه دارید؛ این Gateway نباید به Forward Proxy عمومی و بدون محدودیت تبدیل شود.
-2. IPهای خصوصی/رزروشده، `localhost` و نام‌های رایج Metadata مسدود می‌شوند و مقصد Redirect نیز دوباره اعتبارسنجی می‌شود. Allowlist دفاع اصلی در برابر SSRF مبتنی بر نام دامنه است؛ فقط به بررسی IP اکتفا نکنید.
-3. Cookie مرورگر را در Header دلخواه نفرستید؛ از Cookie Jar مجزای Session استفاده کنید.
-4. کلید Proxy را فقط به‌صورت Cloudflare Secret ذخیره کنید و در کد یا GitHub قرار ندهید.
-5. شمارندهٔ Global در یک Durable Object مرکزی قرار دارد. برای ترافیک بسیار بالا می‌تواند به گلوگاه تبدیل شود؛ توزیع Rate Limit در چند Object تغییر معماری جداگانه‌ای است.
-6. Session و Rate Limit در Durable Object ذخیره می‌شوند. در این نسخه Redis یا Backend حافظه‌ای جایگزین وجود ندارد.
+1. مقصدهای عمومی HTTP و HTTPS بدون ثبت دامنه قابل استفاده‌اند؛ بنابراین این سرویس در عمل یک Gateway عمومی برای مقصدهای اینترنتی است. آن را فقط در چهارچوب مجوز و شرایط استفادهٔ مقصدها به‌کار ببرید.
+2. فیلتر IP خصوصی/شبکهٔ داخلی در این نسخه حذف شده است؛ این کد پیش از ارسال درخواست، مقصدهای خصوصی را مسدود نمی‌کند.
+3. سقف حجم درخواست و پاسخ، Timeout برنامه و سقف تعداد Redirect حذف شده‌اند. محدودیت‌های پلتفرم Cloudflare قابل حذف از کد Worker نیستند.
+4. Cookie مرورگر را در Header دلخواه نفرستید؛ از Cookie Jar مجزای Session استفاده کنید.
+5. کلید Proxy را فقط به‌صورت Cloudflare Secret ذخیره کنید و در کد یا GitHub قرار ندهید.
+6. وضعیت Session در Durable Object ذخیره می‌شود. در این نسخه Redis یا Backend حافظه‌ای جایگزین وجود ندارد.
 7. مسیر WebSocket در Worker پیاده‌سازی شده؛ اما Handshake موفق `101` باید بعد از Deploy واقعی روی Cloudflare آزمایش شود. تست Node فقط مسیر رد درخواست غیر-WebSocket را بررسی می‌کند.
 8. تست‌های Node از Fetch و Durable Object شبیه‌سازی‌شده استفاده می‌کنند. آن‌ها منطق Gateway را می‌سنجند، نه API زندهٔ اشخاص ثالث، سهمیهٔ حساب Cloudflare یا Deploy واقعی را.
 
 ---
 
-## ۱۴. تست و عیب‌یابی
+## ۱۳. تست و عیب‌یابی
 
 اجرای تست‌ها:
 
@@ -630,17 +538,17 @@ npm test
 npm run check
 ```
 
-مجموعهٔ فعلی **۴۰ تست** دارد و سناریوهای زیر را بررسی می‌کند:
+مجموعهٔ فعلی **۳۴ تست** دارد و سناریوهای زیر را بررسی می‌کند:
 
 - Parser تنظیمات و تشخیص YAML نامعتبر
-- Allowlist، Blocklist، IP خصوصی و جلوگیری از SSRF
+- پذیرش مقصدهای HTTP/HTTPS بدون فهرست مقصد و بدون فیلتر IP خصوصی
 - فیلتر هدرها و جلوگیری از ارسال کلید Proxy به مقصد
 - Body خام، JSON و باینری Base64
 - متدهای GET، POST، OPTIONS، HEAD، PUT، PATCH و DELETE
 - CORS Preflight، Credentials و هدرهای Expose
-- Redirect در سه حالت و محدودیت تعداد Redirect
-- Timeout، محدودیت حجم و `Retry-After`
-- Rate Limit جداگانهٔ Session، Origin و Global
+- Redirect در سه حالت، شامل دنبال‌کردن زنجیره بدون سقف شمارشی در سطح برنامه
+- انتقال هدر `Retry-After` دریافتی از مقصد
+- عبور بدنه‌های درخواست و پاسخ بدون سقف حجمی اختصاصی در سطح برنامه
 - Cookie Jar، ویژگی‌های کوکی و جداسازی Originها
 - ساخت، مشاهده و حذف Session
 - API Key و Metrics
@@ -653,10 +561,17 @@ npm run check
 ### چک‌لیست عیب‌یابی پس از Deploy
 
 1. ابتدا `GET /health` را باز کنید. اگر JSON سالم دریافت نشد، Deploy یا نام Worker را بررسی کنید.
-2. اگر `TARGET_NOT_ALLOWED` دریافت کردید، Host مقصد را در `target_allowlist` اضافه و دوباره Deploy کنید.
 3. اگر `UNAUTHORIZED` دریافت کردید، وجود Secret با نام دقیق `API_KEY` و مقدار Header `X-API-Key` را بررسی کنید.
 4. اگر مرورگر خطای CORS می‌دهد، Origin صفحه را در `cors.origins` و هدر/متد موردنیاز را در تنظیمات CORS بررسی کنید.
-5. اگر پاسخ `429` است، `Retry-After` را بخوانید؛ ممکن است Bucket مربوط به Session، Origin یا Global پر شده باشد.
+5. اگر مقصد پاسخ `429` داد، هدر `Retry-After` دریافتی از همان مقصد به کلاینت منتقل می‌شود.
 6. اگر درخواست Session خطا می‌دهد، Session را دوباره بسازید و مطمئن شوید `sessionId` در درخواست بعدی همان مقدار است.
-7. اگر یک Redirect به دامنهٔ دیگری می‌رود و متوقف می‌شود، دامنهٔ نهایی نیز باید در Allowlist مجاز باشد.
+7. اگر Redirect متوقف می‌شود، مقصد نهایی را بررسی کنید؛ Redirect به IP خصوصی، دامنهٔ محلی یا مقصد رزروشده پذیرفته نمی‌شود.
 
+
+
+## Manual network and request controls
+
+The private/local-network destination filter and gateway rate limiting were removed.
+This build also has no application-level request/response byte caps, upstream timeout,
+or redirect-count cap. Cloudflare platform/runtime limits remain independent of this code.
+HTTP and HTTPS URLs are still required. URL-embedded credentials remain rejected.

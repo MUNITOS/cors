@@ -1,9 +1,9 @@
 {
   "name": "munitos-cors-gateway",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare-native CORS proxy with session cookie jar, rate limits and service registry.",
+  "description": "Cloudflare-native CORS gateway with public target routing, session cookie jar and service registry.",
   "main": "index.js",
   "scripts": {
     "dev": "wrangler dev",

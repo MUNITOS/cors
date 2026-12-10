@@ -31,18 +31,7 @@ class MemoryNamespace {
   }
 }
 
-const CONFIG = `timeout_ms: 15000
-max_request_bytes: 1048576
-max_response_bytes: 1048576
-max_redirects: 3
-session_ttl_seconds: 3600
-rate_limit:
-  session_per_minute: 10
-  origin_per_minute: 20
-  global_per_minute: 100
-target_allowlist:
-  - api.example.net
-target_blocklist: []
+const CONFIG = `session_ttl_seconds: 3600
 cors:
   origins:
     - https://app.example.test
@@ -84,19 +73,23 @@ function makeRequest(path, { method = 'GET', headers = {}, body } = {}) {
   return new Request(`https://proxy.example.test${path}`, { method, headers, body });
 }
 
-test('YAML config parser handles nested maps and lists', () => {
+test('YAML config parser handles nested maps and lists without proxy execution caps', () => {
   const parsed = parseConfigYAML(CONFIG);
-  assert.equal(parsed.timeout_ms, 15000);
-  assert.equal(parsed.rate_limit.session_per_minute, 10);
-  assert.deepEqual(parsed.target_allowlist, ['api.example.net']);
-  assert.equal(getConfig({ CONFIG_YAML: CONFIG }).maxRedirects, 3);
+  const config = getConfig({ CONFIG_YAML: CONFIG });
+  assert.equal(parsed.session_ttl_seconds, 3600);
+  assert.equal(config.maxRequestBytes, undefined);
+  assert.equal(config.maxResponseBytes, undefined);
+  assert.equal(config.maxRedirects, undefined);
+  assert.equal(config.timeoutMs, undefined);
 });
 
-test('target guard rejects private IPs and applies allowlist', () => {
-  const config = getConfig({ CONFIG_YAML: CONFIG });
-  assert.throws(() => validateTarget('http://127.0.0.1/admin', { ...config, allowlist: ['*'] }), /Private or reserved/);
-  assert.throws(() => validateTarget('https://not-allowed.net/', config), /not allowlisted/);
-  assert.equal(validateTarget('https://api.example.net/v1', config).hostname, 'api.example.net');
+test('unregistered public internet hostnames are accepted', () => {
+  for (const target of ['https://api.example.net/v1', 'https://not-registered.example.org/', 'https://jsonplaceholder.typicode.com/posts/1']) {
+    assert.equal(validateTarget(target).hostname, new URL(target).hostname);
+  }
+  for (const target of ['http://127.0.0.1/admin', 'http://192.168.1.1/', 'http://[::1]/', 'http://localhost:8787/']) {
+    assert.equal(validateTarget(target).href, new URL(target).href);
+  }
 });
 
 test('cookie parser applies path, domain, expiry and secure attributes', () => {
@@ -180,7 +173,7 @@ test('session mode stores Set-Cookie and sends it on the next request', async ()
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('manual redirect returns Location; follow mode follows within the limit', async () => {
+test('manual redirect returns Location and follow mode reaches the final response', async () => {
   const env = makeEnv();
   const originalFetch = globalThis.fetch;
   let requests = 0;
@@ -198,37 +191,6 @@ test('manual redirect returns Location; follow mode follows within the limit', a
     assert.equal(followed.status, 200);
     assert.equal(await followed.text(), 'done');
     assert.equal(requests, 3);
-  } finally { globalThis.fetch = originalFetch; }
-});
-
-test('SSRF guard blocks localhost before network access', async () => {
-  const env = makeEnv({ CONFIG_YAML: CONFIG.replace('  - api.example.net', '  - "*"') });
-  const originalFetch = globalThis.fetch;
-  let called = false;
-  globalThis.fetch = async () => { called = true; return new Response('should not run'); };
-  try {
-    const response = await worker.fetch(makeRequest('/api/proxy', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: 'http://localhost:8787/admin' }) }), env, {});
-    assert.equal(response.status, 403);
-    assert.equal(called, false);
-  } finally { globalThis.fetch = originalFetch; }
-});
-
-test('per-client rate limit returns 429 and Retry-After', async () => {
-  const rateConfig = CONFIG.replace('session_per_minute: 10', 'session_per_minute: 1');
-  const env = makeEnv({ CONFIG_YAML: rateConfig });
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('ok');
-  try {
-    const req = () => makeRequest('/api/proxy', {
-      method: 'POST', headers: { 'content-type': 'application/json', 'CF-Connecting-IP': '192.0.2.44', Origin: 'https://app.example.test' },
-      body: JSON.stringify({ url: 'https://api.example.net/rate' })
-    });
-    const first = await worker.fetch(req(), env, {});
-    assert.equal(first.status, 200);
-    await first.text();
-    const limited = await worker.fetch(req(), env, {});
-    assert.equal(limited.status, 429);
-    assert.ok(Number(limited.headers.get('retry-after')) >= 1);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -463,30 +425,6 @@ test('session cookie jar isolates cookies by upstream origin', async () => {
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('session, origin and global rate-limit buckets are independently enforced', async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('ok');
-  try {
-    const perOriginEnv = makeEnv({ CONFIG_YAML: CONFIG.replace('origin_per_minute: 20', 'origin_per_minute: 1') });
-    const requestWith = (ip, origin) => makeRequest('/api/proxy', {
-      method: 'POST', headers: { 'content-type': 'application/json', 'CF-Connecting-IP': ip, Origin: origin },
-      body: JSON.stringify({ url: 'https://api.example.net/rate' })
-    });
-    const first = await worker.fetch(requestWith('192.0.2.1', 'https://app.example.test'), perOriginEnv, {});
-    assert.equal(first.status, 200); await first.text();
-    const sameOrigin = await worker.fetch(requestWith('192.0.2.2', 'https://app.example.test'), perOriginEnv, {});
-    assert.equal(sameOrigin.status, 429);
-    assert.equal((await sameOrigin.json()).error.bucket, 'origin');
-
-    const globalEnv = makeEnv({ CONFIG_YAML: CONFIG.replace('global_per_minute: 100', 'global_per_minute: 1') });
-    const firstGlobal = await worker.fetch(requestWith('192.0.2.3', 'https://one.example.test'), globalEnv, {});
-    assert.equal(firstGlobal.status, 200); await firstGlobal.text();
-    const secondGlobal = await worker.fetch(requestWith('192.0.2.4', 'https://two.example.test'), globalEnv, {});
-    assert.equal(secondGlobal.status, 429);
-    assert.equal((await secondGlobal.json()).error.bucket, 'global');
-  } finally { globalThis.fetch = originalFetch; }
-});
-
 test('API key protects proxy routes and private metrics', async () => {
   const env = makeEnv({ API_KEY: 'test-secret' });
   const denied = await worker.fetch(makeRequest('/api/proxy', {
@@ -515,40 +453,41 @@ test('CORS credentials reflect a specific allowed origin and reject wildcard con
   assert.equal((await invalid.json()).error.code, 'CONFIG_INVALID');
 });
 
-test('request body and response size limits return clear errors', async () => {
-  const smallConfig = CONFIG.replace('max_request_bytes: 1048576', 'max_request_bytes: 1024').replace('max_response_bytes: 1048576', 'max_response_bytes: 1024');
-  const env = makeEnv({ CONFIG_YAML: smallConfig });
-  const tooLargeRequest = await worker.fetch(makeRequest('/api/proxy', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url: 'https://api.example.net/x', body: 'x'.repeat(1500) })
-  }), env, {});
-  assert.equal(tooLargeRequest.status, 413);
-  assert.equal((await tooLargeRequest.json()).error.code, 'REQUEST_TOO_LARGE');
-
+test('request and response sizes are not capped by gateway configuration', async () => {
+  const legacyCaps = `${CONFIG}\nmax_request_bytes: 1024\nmax_response_bytes: 1024\n`;
+  const env = makeEnv({ CONFIG_YAML: legacyCaps });
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(new Uint8Array(1500), { status: 200 });
+  let upstreamBodyLength = 0;
+  globalThis.fetch = async (_url, init) => {
+    upstreamBodyLength = init.body?.byteLength ?? init.body?.length ?? 0;
+    return new Response(new Uint8Array(4096), { status: 200 });
+  };
   try {
     const response = await worker.fetch(makeRequest('/api/proxy', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url: 'https://api.example.net/large' })
+      body: JSON.stringify({ url: 'https://api.example.net/large', method: 'POST', body: 'x'.repeat(2048) })
     }), env, {});
-    await assert.rejects(() => response.arrayBuffer(), /response size limit exceeded/i);
+    assert.equal(response.status, 200);
+    assert.ok(upstreamBodyLength >= 2048);
+    assert.equal((await response.arrayBuffer()).byteLength, 4096);
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('upstream timeout produces HTTP 504 and Retry-After is preserved from the destination', async () => {
-  const timeoutEnv = makeEnv({ CONFIG_YAML: CONFIG.replace('timeout_ms: 15000', 'timeout_ms: 100') });
+test('upstream requests have no gateway timeout and preserve destination Retry-After', async () => {
+  const env = makeEnv({ CONFIG_YAML: `${CONFIG}\ntimeout_ms: 100\n` });
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (_url, init) => new Promise((_resolve, reject) => {
-    init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-  });
+  globalThis.fetch = async (_url, init) => {
+    assert.equal(init.signal, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return new Response('completed');
+  };
   try {
     const response = await worker.fetch(makeRequest('/api/proxy', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: 'https://api.example.net/slow' })
-    }), timeoutEnv, {});
-    assert.equal(response.status, 504);
-    assert.equal((await response.json()).error.code, 'UPSTREAM_TIMEOUT');
+    }), env, {});
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'completed');
   } finally { globalThis.fetch = originalFetch; }
 
   const retryEnv = makeEnv();
@@ -564,7 +503,7 @@ test('upstream timeout produces HTTP 504 and Retry-After is preserved from the d
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('redirect limit and cross-origin credential stripping are enforced', async () => {
+test('redirect following and cross-origin credential stripping are enforced', async () => {
   const env = makeEnv();
   const originalFetch = globalThis.fetch;
   const observed = [];
@@ -758,74 +697,42 @@ test('health lists endpoint entry points and service names', async () => {
 });
 
 
-test('per-session limiter keys by session token rather than client IP', async () => {
-  const config = CONFIG.replace('session_per_minute: 10', 'session_per_minute: 1').replace('origin_per_minute: 20', 'origin_per_minute: 100');
-  const env = makeEnv({ CONFIG_YAML: config });
-  const create = await worker.fetch(makeRequest('/api/session', {
-    method: 'POST', headers: { 'CF-Connecting-IP': '192.0.2.111' }
-  }), env, {});
-  assert.equal(create.status, 201);
-  const { sessionId } = await create.json();
+test('redirect following has no gateway hop cap and accepts private redirect targets', async () => {
+  const legacyConfig = `${CONFIG}\nmax_redirects: 1\n`;
+  const env = makeEnv({ CONFIG_YAML: legacyConfig });
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('ok');
-  try {
-    const request = (ip) => makeRequest('/api/proxy', {
-      method: 'POST', headers: { 'content-type': 'application/json', 'CF-Connecting-IP': ip },
-      body: JSON.stringify({ url: 'https://api.example.net/session-limit', mode: 'session', sessionId })
-    });
-    const first = await worker.fetch(request('192.0.2.112'), env, {});
-    assert.equal(first.status, 200); await first.text();
-    const second = await worker.fetch(request('192.0.2.113'), env, {});
-    assert.equal(second.status, 429);
-    const error = await second.json();
-    assert.equal(error.error.bucket, 'session');
-    assert.ok(error.error.retryAfter >= 1);
-  } finally { globalThis.fetch = originalFetch; }
-});
-
-test('redirect maximum is enforced and blocked destinations cannot be reached through redirects', async () => {
-  const env = makeEnv({ CONFIG_YAML: CONFIG.replace('max_redirects: 3', 'max_redirects: 1') });
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => String(url).endsWith('/start')
-    ? new Response(null, { status: 302, headers: { Location: 'https://api.example.net/second' } })
-    : new Response(null, { status: 302, headers: { Location: 'https://api.example.net/third' } });
-  try {
-    const response = await worker.fetch(makeRequest('/api/proxy', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url: 'https://api.example.net/start', redirect: 'follow' })
-    }), env, {});
-    assert.equal(response.status, 502);
-    assert.equal((await response.json()).error.code, 'TOO_MANY_REDIRECTS');
-  } finally { globalThis.fetch = originalFetch; }
-
-  const allowlisted = makeEnv();
   let calls = 0;
   globalThis.fetch = async () => {
     calls++;
-    return new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/admin' } });
+    if (calls <= 12) return new Response(null, { status: 302, headers: { Location: `https://api.example.net/hop-${calls}` } });
+    return new Response('after-twelve-redirects');
   };
   try {
     const response = await worker.fetch(makeRequest('/api/proxy', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: 'https://api.example.net/start', redirect: 'follow' })
-    }), allowlisted, {});
-    assert.equal(response.status, 403);
-    assert.equal((await response.json()).error.code, 'PRIVATE_TARGET_BLOCKED');
-    assert.equal(calls, 1, 'redirect destination must be rejected before the next fetch');
+    }), env, {});
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'after-twelve-redirects');
+    assert.equal(calls, 13);
   } finally { globalThis.fetch = originalFetch; }
-});
 
-test('target blocklist takes precedence over allowlist and blocks private address ranges', () => {
-  const config = getConfig({ CONFIG_YAML: CONFIG });
-  assert.throws(() => validateTarget('https://api.example.net/x', { ...config, blocklist: ['api.example.net'] }), /blocklisted/);
-  const privateTargets = [
-    'http://10.1.2.3/', 'http://172.20.1.5/', 'http://192.168.1.1/',
-    'http://169.254.169.254/', 'http://[::1]/', 'http://[fc00::1]/',
-    'http://metadata.google.internal/'
-  ];
-  for (const target of privateTargets) {
-    assert.throws(() => validateTarget(target, { ...config, allowlist: ['*'] }), /blocked|private|local|metadata/i, target);
-  }
+  const unrestrictedTargets = makeEnv();
+  calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls === 1) return new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/admin' } });
+    return new Response('redirect-followed');
+  };
+  try {
+    const response = await worker.fetch(makeRequest('/api/proxy', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://api.example.net/start', redirect: 'follow' })
+    }), unrestrictedTargets, {});
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'redirect-followed');
+    assert.equal(calls, 2);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test('HEAD, PUT, PATCH and DELETE are passed through with the requested method', async () => {
@@ -846,20 +753,6 @@ test('HEAD, PUT, PATCH and DELETE are passed through with the requested method',
       await response.text();
     }
     assert.deepEqual(methods, ['HEAD', 'PUT', 'PATCH', 'DELETE']);
-  } finally { globalThis.fetch = originalFetch; }
-});
-
-test('declared Content-Length over the response limit is rejected before streaming', async () => {
-  const env = makeEnv({ CONFIG_YAML: CONFIG.replace('max_response_bytes: 1048576', 'max_response_bytes: 1024') });
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('too large', { headers: { 'Content-Length': '4096' } });
-  try {
-    const response = await worker.fetch(makeRequest('/api/proxy', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url: 'https://api.example.net/large-content-length' })
-    }), env, {});
-    assert.equal(response.status, 502);
-    assert.equal((await response.json()).error.code, 'RESPONSE_TOO_LARGE');
   } finally { globalThis.fetch = originalFetch; }
 });
 
