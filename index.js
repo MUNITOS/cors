@@ -1,4 +1,4 @@
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 const INTERNAL = "https://state.internal";
 const HOP_BY_HOP = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -93,6 +93,8 @@ function getConfig(env) {
   return {
     configError,
     sessionTtlSeconds: number("session_ttl_seconds", 604800, 60, 2592000),
+    timeoutMs: number("timeout_ms", 30000, 100, 300000),
+    maxRedirects: number("max_redirects", 5, 0, 20),
     cors: {
       origins: corsOrigins,
       methods: list(cors.allow_methods, ["GET", "POST", "OPTIONS", "HEAD"]),
@@ -377,6 +379,65 @@ function redirectMethod(status, method) {
   if ((status === 301 || status === 302) && method === "POST") return "GET";
   return method;
 }
+
+// Keep the timeout active until the response stream finishes, not merely until
+// fetch() receives response headers. This preserves streaming without allowing
+// a stalled upstream body to run forever.
+function wrapTimedBody(body, requestController, timeoutHandle) {
+  if (!body) {
+    clearTimeout(timeoutHandle);
+    return null;
+  }
+
+  const reader = body.getReader();
+  let outputController;
+  let finished = false;
+
+  const cleanup = () => {
+    if (finished) return false;
+    finished = true;
+    clearTimeout(timeoutHandle);
+    requestController.signal.removeEventListener("abort", onAbort);
+    return true;
+  };
+
+  const onAbort = () => {
+    if (!cleanup()) return;
+    try { Promise.resolve(reader.cancel("upstream timeout")).catch(() => {}); } catch { /* noop */ }
+    try { outputController?.error(new DOMException("Upstream request timed out", "TimeoutError")); } catch { /* stream already closed */ }
+  };
+
+  return new ReadableStream({
+    start(controller) {
+      outputController = controller;
+      if (requestController.signal.aborted) onAbort();
+      else requestController.signal.addEventListener("abort", onAbort, { once: true });
+    },
+    async pull(controller) {
+      if (finished) return;
+      try {
+        const { done, value } = await reader.read();
+        if (finished) return;
+        if (done) {
+          cleanup();
+          try { reader.releaseLock(); } catch { /* noop */ }
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        if (cleanup()) controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      if (cleanup()) {
+        requestController.abort(reason);
+        await reader.cancel(reason);
+      }
+    }
+  });
+}
+
 function responseHeadersFromUpstream(upstream, finalUrl, cookieLines, includeProxyHeaders) {
   const headers = new Headers();
   for (const [name, value] of upstream.headers) {
@@ -397,12 +458,23 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
   let current = validateTarget(url);
   let currentMethod = method.toUpperCase();
   if (!["GET", "POST", "OPTIONS", "HEAD", "PUT", "PATCH", "DELETE"].includes(currentMethod)) throw new ProxyError("METHOD_NOT_ALLOWED", "Unsupported HTTP method", 405);
+  if (!["manual", "follow", "error"].includes(redirectMode)) throw new ProxyError("INVALID_REDIRECT_MODE", "redirect must be manual, follow or error", 400);
+
   let redirects = 0;
+  let timedOut = false;
+  let timeoutTransferred = false;
+  const requestController = new AbortController();
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    requestController.abort();
+  }, config.timeoutMs);
+
   const allCookieLines = [];
   let upstream;
   let requestHeaders = new Headers(headers);
   let requestBody = body;
   const sessionOrigin = () => `${current.protocol}//${current.host}`;
+
   try {
     while (true) {
       const originKey = sessionOrigin();
@@ -411,21 +483,26 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
         if (jarCookie) requestHeaders.set("Cookie", jarCookie);
         else requestHeaders.delete("Cookie");
       } else requestHeaders.delete("Cookie");
+
       const fetchHeaders = new Headers(requestHeaders);
       for (const name of HOP_BY_HOP) fetchHeaders.delete(name);
       fetchHeaders.delete("host");
       fetchHeaders.delete("content-length");
+
       upstream = await fetch(current.href, {
         method: currentMethod,
         headers: fetchHeaders,
         body: ["GET", "HEAD"].includes(currentMethod) ? undefined : requestBody,
-        redirect: "manual"
+        redirect: "manual",
+        signal: requestController.signal
       });
+
       const cookies = splitSetCookieHeaders(upstream.headers);
       if (cookies.length) {
         allCookieLines.push(...cookies);
         if (mode === "session" && sessionId) await saveSetCookies(env, sessionId, originKey, current, cookies, config.sessionTtlSeconds);
       }
+
       const location = upstream.headers.get("location");
       const isRedirect = upstream.status >= 300 && upstream.status < 400;
       if (!isRedirect || redirectMode === "manual") break;
@@ -433,10 +510,24 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
         try { await upstream.body?.cancel("redirect rejected"); } catch { /* noop */ }
         throw new ProxyError("UPSTREAM_REDIRECT", "Destination returned a 3xx response and redirect mode is error", 502, { upstreamStatus: upstream.status, location });
       }
-      if (redirectMode !== "follow") throw new ProxyError("INVALID_REDIRECT_MODE", "redirect must be manual, follow or error", 400);
       if (!location) break;
+      if (redirects >= config.maxRedirects) {
+        try { await upstream.body?.cancel("redirect limit exceeded"); } catch { /* noop */ }
+        throw new ProxyError("REDIRECT_LIMIT_EXCEEDED", "The upstream redirect limit was reached", 502, {
+          redirects,
+          maxRedirects: config.maxRedirects,
+          upstreamStatus: upstream.status
+        });
+      }
+
       try { await upstream.body?.cancel("following redirect"); } catch { /* noop */ }
-      const next = validateTarget(new URL(location, current).href);
+      let next;
+      try { next = validateTarget(new URL(location, current).href); }
+      catch (error) {
+        if (error instanceof ProxyError) throw error;
+        throw new ProxyError("INVALID_REDIRECT_URL", "Destination returned an invalid redirect URL", 502, { upstreamStatus: upstream.status });
+      }
+
       if (next.origin !== current.origin) {
         for (const name of [...requestHeaders.keys()]) {
           if (name === "authorization" || name === "cookie" || name === "x-api-key" || /(?:token|secret|api-key)$/i.test(name)) {
@@ -449,6 +540,7 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
       current = next;
       redirects++;
     }
+
     const includeProxyHeaders = mode !== "passthrough";
     const headersOut = responseHeadersFromUpstream(upstream, current.href, allCookieLines, includeProxyHeaders);
     headersOut.set("X-Request-ID", requestId);
@@ -458,10 +550,27 @@ async function performUpstream({ url, method, headers, body, redirectMode, sessi
       : null;
     let result = new Response(responseBody, { status: upstream.status, statusText: upstream.statusText, headers: headersOut });
     if (service?.postprocess) result = await service.postprocess({ response: result, finalUrl: current.href, redirects, requestId });
+    if (timedOut || requestController.signal.aborted) {
+      throw new ProxyError("UPSTREAM_TIMEOUT", `The upstream request exceeded the ${config.timeoutMs} ms timeout`, 504, {
+        timeoutMs: config.timeoutMs
+      });
+    }
+
+    const timedBody = wrapTimedBody(result.body, requestController, timeoutHandle);
+    result = new Response(timedBody, { status: result.status, statusText: result.statusText, headers: result.headers });
+    timeoutTransferred = Boolean(timedBody);
     return { response: result, finalUrl: current.href, redirects, upstreamStatus: upstream.status, cookieLines: allCookieLines };
   } catch (error) {
+    clearTimeout(timeoutHandle);
+    if (timedOut || requestController.signal.aborted) {
+      throw new ProxyError("UPSTREAM_TIMEOUT", `The upstream request exceeded the ${config.timeoutMs} ms timeout`, 504, {
+        timeoutMs: config.timeoutMs
+      });
+    }
     if (error instanceof ProxyError) throw error;
-    throw new ProxyError("UPSTREAM_FETCH_FAILED", "Could not fetch the upstream destination", 502, { cause: error?.message || "network error" });
+    throw new ProxyError("UPSTREAM_FETCH_FAILED", "Could not fetch the upstream destination", 502, { cause: error?.name || "NetworkError" });
+  } finally {
+    if (!timeoutTransferred) clearTimeout(timeoutHandle);
   }
 }
 
@@ -564,7 +673,7 @@ async function executeProxy(request, env, config, descriptor, requestId, ctx) {
 async function handleEnvelope(request, env, config, requestId, ctx) {
   authenticate(request, env);
   if (request.method !== "POST") return errorResponse("METHOD_NOT_ALLOWED", "Use POST /api/proxy", 405, { allow: "POST, OPTIONS" });
-  const payload = await parseEnvelope(request, config);
+  const payload = await parseEnvelope(request);
   let descriptor;
   const mode = normalizeMode(payload.mode, payload.service ? "service" : "cors");
   if (mode === "service" || payload.service) {
@@ -798,7 +907,14 @@ export default {
       if (config.configError) throw new ProxyError("CONFIG_INVALID", config.configError, 500);
       if (request.method === "OPTIONS" && request.headers.has("Access-Control-Request-Method")) return preflight(request, config);
       let response;
-      if (url.pathname === "/health") response = json({ ok: true, service: "MUNITOS CORS Gateway", version: VERSION, durableState: Boolean(env.STATE), services: Object.keys(SERVICE_REGISTRY) });
+      if (url.pathname === "/health") response = json({
+        ok: true,
+        service: "MUNITOS CORS Gateway",
+        version: VERSION,
+        durableState: Boolean(env.STATE),
+        limits: { timeoutMs: config.timeoutMs, maxRedirects: config.maxRedirects },
+        services: Object.keys(SERVICE_REGISTRY)
+      });
       else if (url.pathname === "/sdk.js") response = sdkResponse(request);
       else if (url.pathname === "/api/metrics") response = await handleMetrics(request, env);
       else if (url.pathname === "/api/proxy") response = await handleEnvelope(request, env, config, requestId, ctx);

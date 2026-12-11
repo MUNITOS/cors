@@ -2,7 +2,7 @@
 
 دروازهٔ CORS مبتنی بر **Cloudflare Workers** با مدیریت Session و Cookie Jar سمت سرور، کنترل Redirect، Streaming، کنترل مصرف منابع، Service Registry، SDK مرورگر و WebSocket برای درخواست‌های دسته‌ای.
 
-> **ساختار پروژه عمداً Flat و پنج‌فایلی است.** هر پنج فایل مستقیماً در ریشهٔ مخزن GitHub قرار می‌گیرند؛ پوشهٔ `src` یا پوشهٔ والد را آپلود نکنید.
+> **ساختار Worker عمداً Flat و پنج‌فایلی است.** پنج فایل اصلی مستقیماً در ریشهٔ مخزن GitHub قرار می‌گیرند؛ پوشهٔ `src` یا پوشهٔ والد نسازید. پوشهٔ `wpcrack-patch` فقط Patch محلی کلاینت است و نباید به‌عنوان فایل Worker Deploy شود.
 
 ```text
 /
@@ -10,7 +10,10 @@
 ├── index.js
 ├── package.json
 ├── test.js
-└── wrangler.jsonc
+├── wrangler.jsonc
+└── wpcrack-patch/                 # Patch محلی wpcrack؛ برای Deploy Worker آپلود نشود
+    ├── INTEGRATION.md
+    └── wpcrack-network-helpers.js
 ```
 
 ---
@@ -29,11 +32,11 @@ https://cors.mwqarjlalyh-938.workers.dev
 GET https://cors.mwqarjlalyh-938.workers.dev/health
 ```
 
-پاسخ سالم شامل `ok: true`، نسخهٔ سرویس، وضعیت Durable Object و نام سرویس‌های ثبت‌شده است.
+پاسخ سالم شامل `ok: true`، نسخهٔ سرویس، وضعیت Durable Object، مقادیر مؤثر `timeoutMs` و `maxRedirects` و نام سرویس‌های ثبت‌شده است.
 
 **هیچ ثبت قبلی برای دامنهٔ مقصد لازم نیست.** هر نشانی عمومی HTTP یا HTTPS را می‌توان مستقیماً در درخواست قرار داد؛ هیچ تنظیم دامنهٔ مقصد یا فهرست مجاز/مسدود در فایل پیکربندی وجود ندارد.
 
-در این نسخه فیلتر IPهای خصوصی/شبکهٔ داخلی، Rate Limit، سقف حجم درخواست و پاسخ، Timeout برنامه و سقف تعداد Redirect حذف شده‌اند. در حالت `follow`، زنجیرهٔ Redirect بدون سقف شمارشی در سطح برنامه دنبال می‌شود. محدودیت‌های ذاتی زمان اجرا و شبکهٔ Cloudflare مستقل از این کد همچنان برقرارند.
+در این نسخه سقف حجمی اختصاصی برای بدنهٔ درخواست/پاسخ و Rate Limit در سطح برنامه اعمال نمی‌شود. برای جلوگیری از درخواست‌های طولانی، Timeout کل درخواست و سقف تعداد Redirect قابل تنظیم‌اند: مقدار پیش‌فرض Timeout برابر ۳۰ ثانیه و سقف Redirect برابر ۵ مرحله است. محدودیت‌های ذاتی زمان اجرا و شبکهٔ Cloudflare مستقل از این کد همچنان برقرارند.
 
 ### کلید API اختیاری
 
@@ -447,7 +450,7 @@ socket.addEventListener('message', (event) => {
 | مقدار | رفتار |
 |---|---|
 | `manual` | Redirect را دنبال نمی‌کند و `Location` را به فراخواننده نشان می‌دهد |
-| `follow` | Redirectها را بدون سقف شمارشی در سطح برنامه دنبال می‌کند |
+| `follow` | Redirectها را تا سقف `max_redirects` دنبال می‌کند؛ مقدار پیش‌فرض ۵ است |
 | `error` | هر پاسخ 3xx را خطا می‌داند |
 
 در Redirect بین دو Origin متفاوت، اطلاعات محرمانه مثل Authorization، Cookie و کلیدهای API از درخواست بعدی حذف می‌شوند.
@@ -462,6 +465,8 @@ socket.addEventListener('message', (event) => {
 | کلید | مقدار پیش‌فرض | کاربرد |
 |---|---:|---|
 | `session_ttl_seconds` | `604800` | عمر Session بر حسب ثانیه |
+| `timeout_ms` | `30000` | Timeout کل درخواست مقصد بر حسب میلی‌ثانیه؛ بازهٔ مجاز ۱۰۰ تا ۳۰۰۰۰۰ |
+| `max_redirects` | `5` | بیشترین تعداد Redirectهای دنبال‌شده؛ بازهٔ مجاز ۰ تا ۲۰ |
 | `cors.origins` | `['*']` | Originهای مجاز مرورگر |
 | `cors.allow_methods` | متدهای HTTP | متدهای مجاز CORS |
 | `cors.allow_headers` | هدرهای متداول | هدرهای مجاز Preflight |
@@ -505,6 +510,8 @@ Parser داخلی، زیرمجموعهٔ سادهٔ YAML شامل Map تو در 
 | `SESSION_REQUIRED` | برای Mode سشن، شناسه لازم است |
 | `SESSION_NOT_FOUND` | Session پیدا نشد یا منقضی شده است |
 | `UPSTREAM_FETCH_FAILED` | دریافت پاسخ از مقصد ناموفق بوده است |
+| `UPSTREAM_TIMEOUT` | درخواست یا جریان پاسخ از Timeout تنظیم‌شده عبور کرده است؛ Status برابر 504 است |
+| `REDIRECT_LIMIT_EXCEEDED` | تعداد Redirectها به سقف پیکربندی‌شده رسیده است |
 | `UPSTREAM_REDIRECT` | حالت Redirect روی `error` است و مقصد Redirect داده است |
 | `CONFIG_INVALID` | پیکربندی Worker نامعتبر است |
 
@@ -514,8 +521,8 @@ Parser داخلی، زیرمجموعهٔ سادهٔ YAML شامل Map تو در 
 ## ۱۲. نکات امنیتی و محدودیت‌های شناخته‌شده
 
 1. مقصدهای عمومی HTTP و HTTPS بدون ثبت دامنه قابل استفاده‌اند؛ بنابراین این سرویس در عمل یک Gateway عمومی برای مقصدهای اینترنتی است. آن را فقط در چهارچوب مجوز و شرایط استفادهٔ مقصدها به‌کار ببرید.
-2. فیلتر IP خصوصی/شبکهٔ داخلی در این نسخه حذف شده است؛ این کد پیش از ارسال درخواست، مقصدهای خصوصی را مسدود نمی‌کند.
-3. سقف حجم درخواست و پاسخ، Timeout برنامه و سقف تعداد Redirect حذف شده‌اند. محدودیت‌های پلتفرم Cloudflare قابل حذف از کد Worker نیستند.
+2. فیلتر IP خصوصی/شبکهٔ داخلی در این نسخه وجود ندارد؛ بنابراین Worker را بدون `API_KEY` روی یک آدرس عمومی منتشر نکنید. دسترسی به مقصدهای خصوصی/داخلی باید فقط در محیط کنترل‌شده و با مجوز روشن آزمایش شود.
+3. Timeout و سقف Redirect در سطح برنامه فعال‌اند؛ اما سقف حجمی اختصاصی برای بدنهٔ درخواست/پاسخ و Rate Limit در این نسخه اعمال نمی‌شود.
 4. Cookie مرورگر را در Header دلخواه نفرستید؛ از Cookie Jar مجزای Session استفاده کنید.
 5. کلید Proxy را فقط به‌صورت Cloudflare Secret ذخیره کنید و در کد یا GitHub قرار ندهید.
 6. وضعیت Session در Durable Object ذخیره می‌شود. در این نسخه Redis یا Backend حافظه‌ای جایگزین وجود ندارد.
@@ -538,7 +545,7 @@ npm test
 npm run check
 ```
 
-مجموعهٔ فعلی **۳۴ تست** دارد و سناریوهای زیر را بررسی می‌کند:
+مجموعهٔ فعلی **۳۵ تست** دارد و سناریوهای زیر را بررسی می‌کند:
 
 - Parser تنظیمات و تشخیص YAML نامعتبر
 - پذیرش مقصدهای HTTP/HTTPS بدون فهرست مقصد و بدون فیلتر IP خصوصی
@@ -546,7 +553,8 @@ npm run check
 - Body خام، JSON و باینری Base64
 - متدهای GET، POST، OPTIONS، HEAD، PUT، PATCH و DELETE
 - CORS Preflight، Credentials و هدرهای Expose
-- Redirect در سه حالت، شامل دنبال‌کردن زنجیره بدون سقف شمارشی در سطح برنامه
+- Redirect در سه حالت، سقف شمارش Redirect و رد زنجیره‌های بیش از حد
+- Timeout برای دریافت Header و خواندن بدنهٔ Streaming و لغو درخواست بالادستی
 - انتقال هدر `Retry-After` دریافتی از مقصد
 - عبور بدنه‌های درخواست و پاسخ بدون سقف حجمی اختصاصی در سطح برنامه
 - Cookie Jar، ویژگی‌های کوکی و جداسازی Originها
@@ -561,17 +569,9 @@ npm run check
 ### چک‌لیست عیب‌یابی پس از Deploy
 
 1. ابتدا `GET /health` را باز کنید. اگر JSON سالم دریافت نشد، Deploy یا نام Worker را بررسی کنید.
-3. اگر `UNAUTHORIZED` دریافت کردید، وجود Secret با نام دقیق `API_KEY` و مقدار Header `X-API-Key` را بررسی کنید.
-4. اگر مرورگر خطای CORS می‌دهد، Origin صفحه را در `cors.origins` و هدر/متد موردنیاز را در تنظیمات CORS بررسی کنید.
-5. اگر مقصد پاسخ `429` داد، هدر `Retry-After` دریافتی از همان مقصد به کلاینت منتقل می‌شود.
-6. اگر درخواست Session خطا می‌دهد، Session را دوباره بسازید و مطمئن شوید `sessionId` در درخواست بعدی همان مقدار است.
-7. اگر Redirect متوقف می‌شود، مقصد نهایی را بررسی کنید؛ Redirect به IP خصوصی، دامنهٔ محلی یا مقصد رزروشده پذیرفته نمی‌شود.
-
-
-
-## Manual network and request controls
-
-The private/local-network destination filter and gateway rate limiting were removed.
-This build also has no application-level request/response byte caps, upstream timeout,
-or redirect-count cap. Cloudflare platform/runtime limits remain independent of this code.
-HTTP and HTTPS URLs are still required. URL-embedded credentials remain rejected.
+2. اگر `UPSTREAM_TIMEOUT` دریافت کردید، مقدار `timeout_ms` و زمان پاسخ مقصد را بررسی کنید.
+3. اگر `REDIRECT_LIMIT_EXCEEDED` دریافت کردید، زنجیرهٔ Redirect مقصد را بررسی کنید؛ مقدار `max_redirects` قابل تنظیم است.
+4. اگر `UNAUTHORIZED` دریافت کردید، وجود Secret با نام دقیق `API_KEY` و مقدار Header `X-API-Key` را بررسی کنید.
+5. اگر مرورگر خطای CORS می‌دهد، Origin صفحه را در `cors.origins` و هدر/متد موردنیاز را در تنظیمات CORS بررسی کنید.
+6. اگر مقصد پاسخ `429` داد، هدر `Retry-After` دریافتی از همان مقصد به کلاینت منتقل می‌شود.
+7. اگر درخواست Session خطا می‌دهد، Session را دوباره بسازید و مطمئن شوید `sessionId` در درخواست بعدی همان مقدار است.

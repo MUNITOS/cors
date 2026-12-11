@@ -73,14 +73,14 @@ function makeRequest(path, { method = 'GET', headers = {}, body } = {}) {
   return new Request(`https://proxy.example.test${path}`, { method, headers, body });
 }
 
-test('YAML config parser handles nested maps and lists without proxy execution caps', () => {
+test('YAML config parser handles nested maps, lists and upstream controls', () => {
   const parsed = parseConfigYAML(CONFIG);
   const config = getConfig({ CONFIG_YAML: CONFIG });
   assert.equal(parsed.session_ttl_seconds, 3600);
   assert.equal(config.maxRequestBytes, undefined);
   assert.equal(config.maxResponseBytes, undefined);
-  assert.equal(config.maxRedirects, undefined);
-  assert.equal(config.timeoutMs, undefined);
+  assert.equal(config.maxRedirects, 5);
+  assert.equal(config.timeoutMs, 30000);
 });
 
 test('unregistered public internet hostnames are accepted', () => {
@@ -107,7 +107,9 @@ test('health and CORS preflight endpoints respond', async () => {
   const env = makeEnv();
   const health = await worker.fetch(makeRequest('/health'), env, {});
   assert.equal(health.status, 200);
-  assert.equal((await health.json()).ok, true);
+  const healthPayload = await health.json();
+  assert.equal(healthPayload.ok, true);
+  assert.deepEqual(healthPayload.limits, { timeoutMs: 30000, maxRedirects: 5 });
 
   const options = await worker.fetch(makeRequest('/api/proxy', { method: 'OPTIONS', headers: { Origin: 'https://app.example.test', 'Access-Control-Request-Method': 'POST' } }), env, {});
   assert.equal(options.status, 204);
@@ -473,21 +475,24 @@ test('request and response sizes are not capped by gateway configuration', async
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('upstream requests have no gateway timeout and preserve destination Retry-After', async () => {
+test('upstream timeout aborts stalled fetches and preserves destination Retry-After', async () => {
   const env = makeEnv({ CONFIG_YAML: `${CONFIG}\ntimeout_ms: 100\n` });
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (_url, init) => {
-    assert.equal(init.signal, undefined);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    return new Response('completed');
-  };
+  globalThis.fetch = async (_url, init) => new Promise((resolve, reject) => {
+    assert.ok(init.signal instanceof AbortSignal);
+    const timer = setTimeout(() => resolve(new Response('completed')), 250);
+    init.signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(new DOMException('The operation was aborted', 'AbortError'));
+    }, { once: true });
+  });
   try {
     const response = await worker.fetch(makeRequest('/api/proxy', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: 'https://api.example.net/slow' })
     }), env, {});
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), 'completed');
+    assert.equal(response.status, 504);
+    assert.equal((await response.json()).error.code, 'UPSTREAM_TIMEOUT');
   } finally { globalThis.fetch = originalFetch; }
 
   const retryEnv = makeEnv();
@@ -687,6 +692,25 @@ test('service paths forward allowed request headers and reject invalid service o
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('upstream timeout remains active while a response body is streaming', async () => {
+  const env = makeEnv({ CONFIG_YAML: `${CONFIG}\ntimeout_ms: 100\n` });
+  const originalFetch = globalThis.fetch;
+  let upstreamCancelled = false;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    pull() { return new Promise((resolve) => setTimeout(resolve, 300)); },
+    cancel() { upstreamCancelled = true; }
+  }));
+  try {
+    const response = await worker.fetch(makeRequest('/api/proxy', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://api.example.net/slow-body' })
+    }), env, {});
+    assert.equal(response.status, 200);
+    await assert.rejects(response.text(), /timed out/i);
+    assert.equal(upstreamCancelled, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('health lists endpoint entry points and service names', async () => {
   const response = await worker.fetch(makeRequest('/'), makeEnv(), {});
   const payload = await response.json();
@@ -697,24 +721,23 @@ test('health lists endpoint entry points and service names', async () => {
 });
 
 
-test('redirect following has no gateway hop cap and accepts private redirect targets', async () => {
-  const legacyConfig = `${CONFIG}\nmax_redirects: 1\n`;
-  const env = makeEnv({ CONFIG_YAML: legacyConfig });
+test('redirect following enforces configured hop cap and preserves existing target handling', async () => {
+  const redirectConfig = `${CONFIG}\nmax_redirects: 1\n`;
+  const env = makeEnv({ CONFIG_YAML: redirectConfig });
   const originalFetch = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async () => {
     calls++;
-    if (calls <= 12) return new Response(null, { status: 302, headers: { Location: `https://api.example.net/hop-${calls}` } });
-    return new Response('after-twelve-redirects');
+    return new Response(null, { status: 302, headers: { Location: `https://api.example.net/hop-${calls}` } });
   };
   try {
     const response = await worker.fetch(makeRequest('/api/proxy', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ url: 'https://api.example.net/start', redirect: 'follow' })
     }), env, {});
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), 'after-twelve-redirects');
-    assert.equal(calls, 13);
+    assert.equal(response.status, 502);
+    assert.equal((await response.json()).error.code, 'REDIRECT_LIMIT_EXCEEDED');
+    assert.equal(calls, 2);
   } finally { globalThis.fetch = originalFetch; }
 
   const unrestrictedTargets = makeEnv();
